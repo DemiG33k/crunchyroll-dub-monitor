@@ -1,59 +1,94 @@
-# Anime Release WhatsApp Monitor
+# cr-dub-monitor
 
-A lightweight Python monitor designed for a Raspberry Pi that polls LiveChart.me for new anime episode releases and sends WhatsApp alerts (with base64-encoded poster thumbnails) via WAHA.
+A lightweight Python monitor that scrapes [AnimeSchedule.net](https://animeschedule.net/) strictly for **Crunchyroll anime dub** releases and sends formatted alerts to a WhatsApp group via a self-hosted [WAHA](https://waha.devlike.pro/) Docker container.
+
+Includes an interactive `curses` terminal UI (`config_ui.py`) for managing `.env` settings, running dry runs, sending test WhatsApp alerts, and viewing logs.
 
 ## Features
 
-- **Live RSS Polling:** Uses LiveChart.me's live episode feed (bypassing stale/Cloudflare-blocked Crunchyroll RSS feeds).
-- **WhatsApp Delivery via WAHA:** Downloads poster thumbnails locally and sends them as base64 payloads for reliable WEBJS rendering.
-- **Watchlist & Blocklist:** Filter to specific shows with `DUB_KEYWORDS` (leave empty to receive all releases) or mute unwanted series with `EXCLUDE_KEYWORDS`.
-- **AniList English Titles:** Optionally queries AniList's free GraphQL API to display English titles alongside Romaji titles.
-- **Crunchyroll Search Links:** Appends a direct Crunchyroll search URL to each alert.
-- **Quiet Hours:** Pauses outbound alerts during a configurable UK time window (`Europe/London`) without dropping episodes.
-- **Self-Healing Failure Alerts:** Tracks consecutive errors or empty runs in SQLite (`seen.db`) and sends a single WhatsApp warning once `FAILURE_THRESHOLD` is reached.
-- **Automatic Log Rotation:** Trims `monitor.log` to `MAX_LOG_LINES` to protect SD card space.
-- **Interactive CLI Config UI:** Built-in `curses` terminal UI (`config_ui.py`) to edit `.env`, toggle features, view logs, and fire test alerts—zero extra dependencies.
+- **Dub-Only Filtering:** Parses the AnimeSchedule DOM directly for entries tagged `data-air-type="dub"` with a Crunchyroll stream link (`data-platform="crunchyroll"`), ignoring raw (`JPN`) and subbed (`SUB`) releases.
+- **Delay Tracking:** Tracks episode status (`delayed` vs `ok`) in SQLite (`dub_monitor.db`) and re-alerts if a delayed dub flips back to airing.
+- **UK Timezone Conversion:** Parses UTC ISO 8601 timestamps and converts them to `Europe/London` (GMT/BST).
+- **URL Normalization:** Standardizes Crunchyroll links to `https://www.crunchyroll.com/...`.
+- **Filtering & Quiet Hours:** Supports comma-separated `WATCHLIST` / `BLOCKLIST` filters and configurable UK quiet hours.
+- **Self-Healing Alerts:** Tracks consecutive scrape failures and sends a WhatsApp alert when the failure threshold is reached.
+- **Interactive CLI UI:** `config_ui.py` lets you edit `.env`, toggle options, trigger dry runs, send test WhatsApp messages, and tail the last 20 log lines.
 
 ## Setup
 
-1. Clone the repo and create a virtual environment:
-   git clone [https://github.com/DemiG33k/crunchyroll-dub-monitor.git](https://github.com/DemiG33k/crunchyroll-dub-monitor.git)
-   cd crunchyroll-dub-monitor
+1. **Create and activate a virtual environment:**
+   ```bash
    python3 -m venv venv
    source venv/bin/activate
-   pip install requests python-dotenv
+   pip install requests beautifulsoup4 python-dotenv
+   ```
 
-2. Create `.env` with your WAHA settings (or edit via `python config_ui.py`):
-   WAHA_URL=http://localhost:3005
-   WAHA_SESSION=default
-   WAHA_API_KEY=your_api_key
-   WA_TARGET_CHAT_ID=120363415935067792@g.us
-   RSS_URL=[https://www.livechart.me/feeds/episodes](https://www.livechart.me/feeds/episodes)
+2. **Configure `.env`:**
+   Create a `.env` file in the project root (or use `python3 config_ui.py`):
+   ```env
    ALERT_HEADER=New Anime Episode Aired!
-   ENABLE_ANILIST=1
-   ENABLE_CR_SEARCH_LINK=1
-   DUB_KEYWORDS=
-   EXCLUDE_KEYWORDS=
-   QUIET_HOURS_ENABLED=0
+   WATCHLIST=
+   BLOCKLIST=
+   INCLUDE_CR_LINK=true
+   QUIET_HOURS_ENABLED=false
    QUIET_START=23:30
    QUIET_END=07:00
-   FAILURE_ALERT_ENABLED=1
-   FAILURE_THRESHOLD=12
+   SELF_HEALING_ALERTS=true
+   FAILURE_ALERT_THRESHOLD=12
    MAX_LOG_LINES=1000
-   DEBUG=0
+   DEBUG_LOGGING=false
+   ANIMESCHEDULE_URL=https://animeschedule.net/
+
+   # WhatsApp / WAHA
+   WHATSAPP_CHAT_ID=your-group-id@g.us
+   WHATSAPP_API_URL=http://localhost:3005/api/sendText
+   WHATSAPP_API_KEY=your-waha-api-key
+   WHATSAPP_SESSION=default
+   ```
+
+3. **Seed the database (first run only):**
+   To avoid blasting all currently listed episodes to your WhatsApp group on the first live run, seed `dub_monitor.db` once:
+   ```bash
+   python3 -c "
+   import cr_dub_monitor as m
+   from datetime import datetime, timezone
+   logger = m.setup_logging()
+   conn = m.init_db()
+   now = datetime.now(timezone.utc).isoformat()
+   entries = m.fetch_crunchyroll_dubs(logger)
+   for item in entries:
+       conn.execute(
+           'INSERT OR IGNORE INTO episodes (show_id, episode, title, status, air_time_utc, crunchyroll_url, notified_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+           (item['show_id'], item['episode'], item['title'], item['status'], item['air_time_utc'], item['crunchyroll_url'], now)
+       )
+   conn.commit()
+   print(f'Seeded {len(entries)} entries into {m.DB_PATH}')
+   "
+   ```
 
 ## Usage
 
-- Open Config UI: `python config_ui.py` (`Up/Down` to navigate, `Enter`/`Space` to edit or toggle, `s` to save, `q` to quit)
-- Dry-run (no WhatsApp sent): `python monitor.py --dry-run`
-- Send test alert: `python monitor.py --test-alert`
+- **Interactive Config UI:**
+  ```bash
+  python3 config_ui.py
+  ```
+- **Dry Run (prints alerts without sending or updating the DB):**
+  ```bash
+  python3 cr_dub_monitor.py --dry-run
+  ```
+- **Live Run:**
+  ```bash
+  python3 cr_dub_monitor.py
+  ```
 
-## Cronjob (15-Minute Polling)
+## Cron Scheduling
 
-Add this to `crontab -e`:
-*/15 * * * * cd $HOME/cr-dub-monitor && $HOME/cr-dub-monitor/venv/bin/python monitor.py >> $HOME/cr-dub-monitor/monitor.log 2>&1
+To check every 30 minutes:
+```bash
+echo "*/30 * * * * cd /home/demigeek/cr-dub-monitor && /home/demigeek/cr-dub-monitor/venv/bin/python3 cr_dub_monitor.py >> dub_monitor.log 2>&1" | crontab -
+```
 
 ## Notes
 
-- **Group vs. Self-Messaging:** Targeting a WhatsApp group (`@g.us`) gives you a dedicated alert thread instead of messaging yourself (`@c.us`).
-- **Database:** Seen episode IDs and failure counts are stored locally in `seen.db`.
+- `.env`, `*.db`, `*.log`, `venv/`, and `__pycache__/` are gitignored to keep credentials and local state out of version control.
+- Replaces the legacy LiveChart RSS monitor (`monitor.py`).
