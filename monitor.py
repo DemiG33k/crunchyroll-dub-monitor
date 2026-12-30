@@ -1,316 +1,322 @@
-#!/usr/bin/env python3
-import argparse
+import base64
 import logging
 import os
 import re
 import sqlite3
 import sys
-import time
-from datetime import datetime
-from typing import Dict, List, Optional
-from urllib.parse import urljoin
+import urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 
 import requests
-import xml.etree.ElementTree as ET
 from dotenv import load_dotenv
 
-load_dotenv()
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+DB_PATH = os.path.join(BASE_DIR, "seen.db")
+LOG_PATH = os.path.join(BASE_DIR, "monitor.log")
 
-# Logging setup
+load_dotenv(ENV_PATH, override=True)
+
+def env_bool(key: str, default: bool = False) -> bool:
+    return os.getenv(key, "1" if default else "0").strip().lower() in ("1", "true", "yes", "on")
+
+WAHA_URL = os.getenv("WAHA_URL", "http://localhost:3005").rstrip("/")
+WAHA_SESSION = os.getenv("WAHA_SESSION", "default")
+WAHA_API_KEY = os.getenv("WAHA_API_KEY", "")
+WA_TARGET_CHAT_ID = os.getenv("WA_TARGET_CHAT_ID", "")
+
+RSS_URL = os.getenv("RSS_URL", "https://www.livechart.me/feeds/episodes")
+ALERT_HEADER = os.getenv("ALERT_HEADER", "New Anime Episode Aired!")
+ENABLE_ANILIST = env_bool("ENABLE_ANILIST", True)
+ENABLE_CR_SEARCH_LINK = env_bool("ENABLE_CR_SEARCH_LINK", True)
+
+DUB_KEYWORDS = [k.strip().lower() for k in os.getenv("DUB_KEYWORDS", "").split(",") if k.strip()]
+EXCLUDE_KEYWORDS = [k.strip().lower() for k in os.getenv("EXCLUDE_KEYWORDS", "").split(",") if k.strip()]
+
+QUIET_HOURS_ENABLED = env_bool("QUIET_HOURS_ENABLED", False)
+QUIET_START = os.getenv("QUIET_START", "23:30").strip()
+QUIET_END = os.getenv("QUIET_END", "07:00").strip()
+
+FAILURE_ALERT_ENABLED = env_bool("FAILURE_ALERT_ENABLED", True)
+FAILURE_THRESHOLD = int(os.getenv("FAILURE_THRESHOLD", "12"))
+MAX_LOG_LINES = int(os.getenv("MAX_LOG_LINES", "1000"))
+DEBUG = env_bool("DEBUG", False)
+
 logging.basicConfig(
-    level=logging.DEBUG if os.getenv("DEBUG", "1") == "1" else logging.INFO,
+    level=logging.DEBUG if DEBUG else logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
 )
 log = logging.getLogger("cr-dub-monitor")
+UK_TZ = ZoneInfo("Europe/London")
 
-# Config
-DB_PATH = os.getenv("DB_PATH", "seen.db")
-WA_PROVIDER = os.getenv("WA_PROVIDER", "waha").lower()
-WAHA_URL = os.getenv("WAHA_URL", "http://localhost:3000").rstrip("/")
-WAHA_SESSION = os.getenv("WAHA_SESSION", "default")
-WA_TARGET_CHAT_ID = os.getenv("WA_TARGET_CHAT_ID", "")
-GREEN_INSTANCE_ID = os.getenv("GREEN_INSTANCE_ID", "")
-GREEN_API_TOKEN = os.getenv("GREEN_API_TOKEN", "")
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "900"))
-DUB_KEYWORDS = [
-    k.strip().lower()
-    for k in os.getenv("DUB_KEYWORDS", "english dub,dub,english audio").split(",")
-    if k.strip()
-]
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-GB,en;q=0.9",
-}
+def trim_log() -> None:
+    if MAX_LOG_LINES <= 0 or not os.path.exists(LOG_PATH):
+        return
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.readlines()
+        if len(lines) > MAX_LOG_LINES:
+            with open(LOG_PATH, "w", encoding="utf-8") as f:
+                f.writelines(lines[-MAX_LOG_LINES:])
+    except Exception as e:
+        log.debug(f"Log trim skipped: {e}")
 
 
 def init_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS seen_episodes (
-            ep_id TEXT PRIMARY KEY,
+        """CREATE TABLE IF NOT EXISTS seen (
+            id TEXT PRIMARY KEY,
             title TEXT,
-            url TEXT,
-            thumbnail TEXT,
             seen_at TEXT
-        )
-        """
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS state (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )"""
     )
     conn.commit()
     return conn
 
 
-def is_seen(conn: sqlite3.Connection, ep_id: str) -> bool:
-    cur = conn.execute("SELECT 1 FROM seen_episodes WHERE ep_id = ?", (ep_id,))
-    return cur.fetchone() is not None
+def get_state(conn: sqlite3.Connection, key: str, default: str = "0") -> str:
+    row = conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
 
 
-def mark_seen(conn: sqlite3.Connection, ep: Dict[str, str]) -> None:
+def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute(
-        """
-        INSERT OR IGNORE INTO seen_episodes (ep_id, title, url, thumbnail, seen_at)
-        VALUES (?, ?, ?, ?, ?)
-        """,
-        (
-            ep["id"],
-            ep["title"],
-            ep["url"],
-            ep.get("thumbnail", ""),
-            datetime.utcnow().isoformat(),
-        ),
+        "INSERT INTO state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
     )
     conn.commit()
 
 
-def is_dub_release(text: str) -> bool:
+def is_quiet_hours() -> bool:
+    if not QUIET_HOURS_ENABLED:
+        return False
+    try:
+        now = datetime.now(UK_TZ)
+        now_m = now.hour * 60 + now.minute
+        sh, sm = map(int, QUIET_START.split(":"))
+        eh, em = map(int, QUIET_END.split(":"))
+        start_m, end_m = sh * 60 + sm, eh * 60 + em
+        if start_m <= end_m:
+            return start_m <= now_m < end_m
+        return now_m >= start_m or now_m < end_m
+    except Exception:
+        return False
+
+
+def matches_filters(text: str) -> bool:
+    lower = text.lower()
+    for ex in EXCLUDE_KEYWORDS:
+        if ex in lower:
+            return False
     if not DUB_KEYWORDS:
         return True
-    lower = text.lower()
-    # Explicitly catch "(English Dub)", "English Dub", "[Dub]", etc.
-    for kw in DUB_KEYWORDS:
-        if re.search(rf"\b{re.escape(kw)}\b", lower):
-            return True
-    return False
+    return any(kw in lower for kw in DUB_KEYWORDS)
 
 
-def fetch_calendar_html() -> List[Dict[str, str]]:
-    """Scrapes the Crunchyroll simulcast calendar HTML page."""
-    url = "https://www.crunchyroll.com/simulcastcalendar"
-    log.debug(f"Fetching {url}")
-    resp = requests.get(url, headers=HEADERS, timeout=20)
-    resp.raise_for_status()
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    episodes: List[Dict[str, str]] = []
-
-    # Crunchyroll calendar cards use article.release
-    cards = soup.select("article.release")
-    log.debug(f"Found {len(cards)} calendar cards")
-
-    for card in cards:
-        title_el = card.select_one("h1.season-name a") or card.select_one(".episode-name")
-        link_el = card.select_one("a.available-episode-link") or card.select_one("a[href]")
-        img_el = card.select_one("img.thumbnail") or card.select_one("img")
-        ep_el = card.select_one("h1.episode-name") or card.select_one(".episode-number")
-        time_el = card.select_one("time.available-time")
-
-        show_title = title_el.get_text(" ", strip=True) if title_el else ""
-        ep_text = ep_el.get_text(" ", strip=True) if ep_el else ""
-        full_text = f"{show_title} {ep_text} {card.get_text(' ', strip=True)}"
-
-        if not is_dub_release(full_text):
-            continue
-
-        href = urljoin(url, link_el["href"]) if link_el and link_el.get("href") else url
-        thumb = ""
-        if img_el:
-            thumb = img_el.get("src") or img_el.get("data-src") or ""
-
-        air_time = time_el.get_text(strip=True) if time_el else ""
-        ep_id = href.rstrip("/").split("/")[-1] or f"{show_title}-{ep_text}"
-
-        episodes.append(
-            {
-                "id": ep_id,
-                "title": f"{show_title} - {ep_text}".strip(" -"),
-                "url": href,
-                "thumbnail": thumb,
-                "air_time": air_time,
-            }
+def lookup_english_title(raw_title: str) -> str | None:
+    if not ENABLE_ANILIST:
+        return None
+    # Strip trailing episode marker like " #13"
+    clean = re.sub(r"\s*#\d+.*$", "", raw_title).strip()
+    if len(clean) < 2:
+        return None
+    query = """
+    query ($search: String) {
+      Media(search: $search, type: ANIME) {
+        title { english romaji }
+      }
+    }
+    """
+    try:
+        r = requests.post(
+            "https://graphql.anilist.co",
+            json={"query": query, "variables": {"search": clean}},
+            timeout=6,
         )
+        if r.status_code == 200:
+            media = (r.json().get("data") or {}).get("Media") or {}
+            titles = media.get("title") or {}
+            eng = titles.get("english")
+            if eng and eng.lower() != clean.lower():
+                return eng
+    except Exception as e:
+        log.debug(f"AniList lookup failed for '{clean}': {e}")
+    return None
 
-    log.info(f"Filtered {len(episodes)} dub episodes from calendar")
-    return episodes
 
-
-def fetch_rss_fallback() -> List[Dict[str, str]]:
-    url = "https://www.livechart.me/feeds/episodes"
-    log.debug(f"Fetching RSS: {url}")
-    resp = requests.get(url, headers=HEADERS, timeout=20)
+def fetch_episodes() -> list[dict]:
+    headers = {"User-Agent": "Mozilla/5.0 (cr-dub-monitor)"}
+    log.debug(f"Fetching RSS: {RSS_URL}")
+    resp = requests.get(RSS_URL, headers=headers, timeout=15)
     resp.raise_for_status()
+
     root = ET.fromstring(resp.content)
     ns = {"media": "http://search.yahoo.com/mrss/"}
+    items = root.findall("./channel/item")
     episodes = []
-    for item in root.findall("./channel/item"):
+
+    for item in items:
         title = (item.findtext("title") or "").strip()
         desc = (item.findtext("description") or "").strip()
         link = (item.findtext("link") or "").strip()
         guid = (item.findtext("guid") or link).strip()
-        if not is_dub_release(f"{title} {desc}"):
-            log.debug(f"Skipping non-dub: {title}")
+
+        if not matches_filters(f"{title} {desc}"):
+            log.debug(f"Filtered out: {title}")
             continue
+
         mt = item.find("media:thumbnail", ns)
         thumb = mt.attrib.get("url", "") if mt is not None else ""
-        from email.utils import parsedate_to_datetime
-        from zoneinfo import ZoneInfo
+        if not thumb:
+            enc = item.find("enclosure")
+            thumb = enc.attrib.get("url", "") if enc is not None else ""
+
         raw_date = (item.findtext("pubDate") or "").strip()
         try:
-            uk_time = parsedate_to_datetime(raw_date).astimezone(ZoneInfo("Europe/London")).strftime("%a %d %b, %H:%M %Z")
+            air_time = parsedate_to_datetime(raw_date).astimezone(UK_TZ).strftime("%a %d %b, %H:%M %Z")
         except Exception:
-            uk_time = raw_date
-        episodes.append({"id": guid, "title": title, "url": link, "thumbnail": thumb, "air_time": uk_time})
-    log.info(f"Filtered {len(episodes)} dub episodes from RSS")
+            air_time = raw_date
+
+        episodes.append({
+            "id": guid,
+            "title": title,
+            "url": link,
+            "thumbnail": thumb,
+            "air_time": air_time,
+        })
+
     return episodes
 
-def send_whatsapp_waha(caption: str, image_url: Optional[str]) -> bool:
-    if not WA_TARGET_CHAT_ID:
-        log.error("WA_TARGET_CHAT_ID is not set in .env")
-        return False
 
-    if image_url:
-        endpoint = f"{WAHA_URL}/api/sendImage"
-        import base64
-        img_resp = requests.get(image_url, headers=HEADERS, timeout=15)
-        img_resp.raise_for_status()
-        b64 = base64.b64encode(img_resp.content).decode("utf-8")
-        mime = img_resp.headers.get("Content-Type", "image/jpeg").split(";")[0]
-        payload = {
-            "session": WAHA_SESSION,
-            "chatId": WA_TARGET_CHAT_ID,
-            "file": {"mimetype": mime, "filename": "thumb.jpg", "data": b64},
-            "caption": caption,
-        }
-    else:
-        endpoint = f"{WAHA_URL}/api/sendText"
-        payload = {
-            "session": WAHA_SESSION,
-            "chatId": WA_TARGET_CHAT_ID,
-            "text": caption,
-        }
-
-    log.debug(f"POST {endpoint} -> {payload}")
-    headers = {"X-Api-Key": os.getenv("WAHA_API_KEY", "")}; resp = requests.post(endpoint, json=payload, headers=headers, timeout=20)
-    if resp.status_code in (200, 201):
-        log.info("WhatsApp notification sent via WAHA")
-        return True
-    log.error(f"WAHA failed ({resp.status_code}): {resp.text}")
-    return False
+def format_caption(ep: dict, eng_title: str | None = None) -> str:
+    lines = [ALERT_HEADER, "", f"*{ep['title']}*"]
+    if eng_title:
+        lines.append(f"EN: {eng_title}")
+    if ep.get("air_time"):
+        lines.append(f"Time: {ep['air_time']}")
+    if ep.get("url"):
+        lines.append(ep["url"])
+    if ENABLE_CR_SEARCH_LINK:
+        base_name = re.sub(r"\s*#\d+.*$", "", eng_title or ep["title"]).strip()
+        q = urllib.parse.quote(base_name)
+        lines.append(f"Crunchyroll: https://www.crunchyroll.com/search?q={q}")
+    return "\n".join(lines)
 
 
-def send_whatsapp_greenapi(caption: str, image_url: Optional[str]) -> bool:
-    if not (GREEN_INSTANCE_ID and GREEN_API_TOKEN and WA_TARGET_CHAT_ID):
-        log.error("Green-API credentials or WA_TARGET_CHAT_ID missing in .env")
-        return False
-
-    base = f"https://api.green-api.com/waInstance{GREEN_INSTANCE_ID}"
-    if image_url:
-        endpoint = f"{base}/sendFileByUrl/{GREEN_API_TOKEN}"
-        payload = {
-            "chatId": WA_TARGET_CHAT_ID,
-            "urlFile": image_url,
-            "fileName": "thumbnail.jpg",
-            "caption": caption,
-        }
-    else:
-        endpoint = f"{base}/sendMessage/{GREEN_API_TOKEN}"
-        payload = {
-            "chatId": WA_TARGET_CHAT_ID,
-            "message": caption,
-        }
-
-    log.debug(f"POST {endpoint}")
-    headers = {"X-Api-Key": os.getenv("WAHA_API_KEY", "")}; resp = requests.post(endpoint, json=payload, headers=headers, timeout=20)
-    if resp.status_code == 200:
-        log.info("WhatsApp notification sent via Green-API")
-        return True
-    log.error(f"Green-API failed ({resp.status_code}): {resp.text}")
-    return False
-
-
-def notify(ep: Dict[str, str], dry_run: bool = False) -> bool:
-    time_line = f"\nTime: {ep['air_time']}" if ep.get("air_time") else ""
-    caption = f"New Crunchyroll Dub Released!\n\n*{ep['title']}*{time_line}\n{ep['url']}"
-    thumb = ep.get("thumbnail") or None
-
-    if dry_run:
-        log.info(f"[DRY RUN] Would send:\n{caption}\nThumbnail: {thumb}")
-        return True
-
-    if WA_PROVIDER == "greenapi":
-        return send_whatsapp_greenapi(caption, thumb)
-    return send_whatsapp_waha(caption, thumb)
-
-
-def run_check(conn: sqlite3.Connection, dry_run: bool = False) -> None:
-    try:
-        episodes = fetch_rss_fallback()
-        if not episodes:
-            log.warning("Calendar HTML returned 0 dubs (possible layout change/CF). Trying RSS fallback.")
-            episodes = fetch_rss_fallback()
-    except Exception as e:
-        log.error(f"Error fetching calendar HTML: {e}. Trying RSS fallback.")
+def send_whatsapp(caption: str, thumb_url: str = "") -> bool:
+    headers = {"X-Api-Key": WAHA_API_KEY, "Content-Type": "application/json"}
+    if thumb_url:
         try:
-            episodes = fetch_rss_fallback()
-        except Exception as e2:
-            log.error(f"RSS fallback also failed: {e2}")
-            return
+            img = requests.get(thumb_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            img.raise_for_status()
+            ctype = img.headers.get("Content-Type", "image/jpeg").split(";")[0]
+            b64 = base64.b64encode(img.content).decode("ascii")
+            payload = {
+                "session": WAHA_SESSION,
+                "chatId": WA_TARGET_CHAT_ID,
+                "caption": caption,
+                "file": {
+                    "mimetype": ctype,
+                    "filename": "poster.jpg",
+                    "data": b64,
+                },
+            }
+            r = requests.post(f"{WAHA_URL}/api/sendImage", json=payload, headers=headers, timeout=20)
+            if r.status_code in (200, 201):
+                return True
+            log.warning(f"sendImage failed ({r.status_code}): {r.text[:200]}")
+        except Exception as e:
+            log.warning(f"Thumbnail download/send failed, falling back to text: {e}")
 
-    new_count = 0
-    for ep in episodes:
-        if is_seen(conn, ep["id"]):
-            log.debug(f"Already seen: {ep['title']}")
-            continue
-
-        log.info(f"NEW DUB FOUND: {ep['title']}")
-        if notify(ep, dry_run=dry_run):
-            mark_seen(conn, ep)
-            new_count += 1
-
-    log.info(f"Check complete. New dub notifications sent: {new_count}")
+    payload = {"session": WAHA_SESSION, "chatId": WA_TARGET_CHAT_ID, "text": caption}
+    r = requests.post(f"{WAHA_URL}/api/sendText", json=payload, headers=headers, timeout=15)
+    if r.status_code in (200, 201):
+        return True
+    log.error(f"sendText failed ({r.status_code}): {r.text[:200]}")
+    return False
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Crunchyroll Dub Calendar WhatsApp Monitor")
-    parser.add_argument("--dry-run", action="store_true", help="Print alerts without sending WhatsApp messages")
-    parser.add_argument("--loop", action="store_true", help="Run continuously every POLL_INTERVAL seconds")
-    parser.add_argument("--test-alert", action="store_true", help="Send a test WhatsApp message with thumbnail")
-    args = parser.parse_args()
-
+    dry_run = "--dry-run" in sys.argv
+    test_alert = "--test-alert" in sys.argv
     conn = init_db()
 
-    if args.test_alert:
-        test_ep = {
-            "id": "test-001",
-            "title": "Test Dub Episode (English Dub)",
-            "url": "https://www.crunchyroll.com",
-            "thumbnail": "https://picsum.photos/640/360.jpg",
-            "air_time": "Now",
+    if test_alert:
+        sample = {
+            "title": "Test Anime Episode #1",
+            "url": "https://www.livechart.me",
+            "air_time": datetime.now(UK_TZ).strftime("%a %d %b, %H:%M %Z"),
         }
-        notify(test_ep, dry_run=args.dry_run)
+        caption = format_caption(sample, "Test Anime (English Title)")
+        ok = send_whatsapp(caption)
+        log.info(f"Test alert sent: {ok}")
         return
 
-    if args.loop:
-        log.info(f"Starting loop mode (interval={POLL_INTERVAL}s)")
-        while True:
-            run_check(conn, dry_run=args.dry_run)
-            time.sleep(POLL_INTERVAL)
+    if is_quiet_hours() and not dry_run:
+        log.info(f"Quiet hours active ({QUIET_START}-{QUIET_END} UK). Holding alerts.")
+        trim_log()
+        return
+
+    try:
+        episodes = fetch_episodes()
+    except Exception as e:
+        fails = int(get_state(conn, "consecutive_failures", "0")) + 1
+        set_state(conn, "consecutive_failures", str(fails))
+        log.error(f"Feed fetch failed ({fails} in a row): {e}")
+        if FAILURE_ALERT_ENABLED and fails == FAILURE_THRESHOLD and not dry_run:
+            send_whatsapp(f"⚠️ Anime Monitor Alert\nFeed has failed {fails} times in a row:\n{e}")
+        trim_log()
+        return
+
+    if not episodes and not DUB_KEYWORDS:
+        fails = int(get_state(conn, "consecutive_failures", "0")) + 1
+        set_state(conn, "consecutive_failures", str(fails))
+        if FAILURE_ALERT_ENABLED and fails == FAILURE_THRESHOLD and not dry_run:
+            send_whatsapp(f"⚠️ Anime Monitor Alert\nFeed returned 0 items for {fails} consecutive checks.")
     else:
-        run_check(conn, dry_run=args.dry_run)
+        set_state(conn, "consecutive_failures", "0")
+
+    log.info(f"Matched {len(episodes)} episodes from feed")
+    sent = 0
+
+    for ep in episodes:
+        exists = conn.execute("SELECT 1 FROM seen WHERE id = ?", (ep["id"],)).fetchone()
+        if exists:
+            continue
+
+        eng_title = lookup_english_title(ep["title"])
+        caption = format_caption(ep, eng_title)
+        log.info(f"NEW EPISODE: {ep['title']}" + (f" ({eng_title})" if eng_title else ""))
+
+        if dry_run:
+            log.info(f"[DRY RUN] Would send:\n{caption}")
+            sent += 1
+        else:
+            if send_whatsapp(caption, ep.get("thumbnail", "")):
+                sent += 1
+            else:
+                continue
+
+        if not dry_run:
+            conn.execute(
+                "INSERT OR IGNORE INTO seen (id, title, seen_at) VALUES (?, ?, ?)",
+                (ep["id"], ep["title"], datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+
+    log.info(f"Check complete. Notifications sent: {sent}")
+    trim_log()
 
 
 if __name__ == "__main__":
