@@ -88,6 +88,8 @@ def mark_seen(conn: sqlite3.Connection, ep: Dict[str, str]) -> None:
 
 
 def is_dub_release(text: str) -> bool:
+    if not DUB_KEYWORDS:
+        return True
     lower = text.lower()
     # Explicitly catch "(English Dub)", "English Dub", "[Dub]", etc.
     for kw in DUB_KEYWORDS:
@@ -147,7 +149,7 @@ def fetch_calendar_html() -> List[Dict[str, str]]:
 
 
 def fetch_rss_fallback() -> List[Dict[str, str]]:
-    url = "https://www.crunchyroll.com/rss/anime"
+    url = "https://www.livechart.me/feeds/episodes"
     log.debug(f"Fetching RSS: {url}")
     resp = requests.get(url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
@@ -164,7 +166,14 @@ def fetch_rss_fallback() -> List[Dict[str, str]]:
             continue
         mt = item.find("media:thumbnail", ns)
         thumb = mt.attrib.get("url", "") if mt is not None else ""
-        episodes.append({"id": guid, "title": title, "url": link, "thumbnail": thumb, "air_time": (item.findtext("pubDate") or "").strip()})
+        from email.utils import parsedate_to_datetime
+        from zoneinfo import ZoneInfo
+        raw_date = (item.findtext("pubDate") or "").strip()
+        try:
+            uk_time = parsedate_to_datetime(raw_date).astimezone(ZoneInfo("Europe/London")).strftime("%a %d %b, %H:%M %Z")
+        except Exception:
+            uk_time = raw_date
+        episodes.append({"id": guid, "title": title, "url": link, "thumbnail": thumb, "air_time": uk_time})
     log.info(f"Filtered {len(episodes)} dub episodes from RSS")
     return episodes
 
